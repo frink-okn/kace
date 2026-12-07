@@ -114,6 +114,20 @@ class Config(BaseModel):
     # volume only holds the finished index -- and on the serving side that is
     # premium SSD billed by the provisioned TiB, not by what is used.
     qlever_index_serving_pvc_size: str
+    # kgf-rs bundle flow (/convert_kgf, /handle_tag_creation_kgf). KACE writes
+    # the bucket with its own HMAC key: the server's kgf-bundles-reader key is
+    # read-only, and the qlever index bucket key is not reused.
+    kgf_image: str
+    kgf_bucket: str
+    kgf_bucket_endpoint: str
+    kgf_bucket_access_key: str
+    kgf_bucket_secret_key: str
+    kgf_prefixes_url: str
+    kgf_deployment: str
+    kgf_public_url: str
+    # Where owner failure issues are opened ("org/repo"); needs gh_token. Same
+    # repo the RIOT validation Job files its issues in.
+    owner_issue_repo: str
 
 
 
@@ -199,4 +213,13 @@ config = Config(
     qlever_index_bucket_secret_key=os.environ.get('QLEVER_INDEX_BUCKET_SECRET_KEY', ''),
     qlever_index_serving_storage_class=os.environ.get('QLEVER_INDEX_SERVING_STORAGE_CLASS', 'premium-rwo'),
     qlever_index_serving_pvc_size=os.environ.get('QLEVER_INDEX_SERVING_PVC_SIZE', ''),
+    kgf_image=os.environ.get('KGF_IMAGE', 'ghcr.io/frink-okn/kgf:v0.6.0'),
+    kgf_bucket=os.environ.get('KGF_BUCKET', 'frink-kgf-bundles'),
+    kgf_bucket_endpoint=os.environ.get('KGF_BUCKET_ENDPOINT', 'https://storage.googleapis.com'),
+    kgf_bucket_access_key=os.environ.get('KGF_BUCKET_ACCESS_KEY', ''),
+    kgf_bucket_secret_key=os.environ.get('KGF_BUCKET_SECRET_KEY', ''),
+    kgf_prefixes_url=os.environ.get('KGF_PREFIXES_URL', 'https://raw.githubusercontent.com/frink-okn/okn-registry/refs/heads/main/docs/registry/prefixes.yaml'),
+    kgf_deployment=os.environ.get('KGF_DEPLOYMENT', 'frink-kgf-server'),
+    kgf_public_url=os.environ.get('KGF_PUBLIC_URL', 'https://apps.okn.us/kgf'),
+    owner_issue_repo=os.environ.get('OWNER_ISSUE_REPO', 'frink-okn/graph-coordination'),
 )

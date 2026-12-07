@@ -83,6 +83,15 @@ indexBucket:
   accessKeyKey: "access_key"
   secretKeyKey: "secret_key"
 
+# KACE's WRITER HMAC key for kgf_bucket (the kgf server's kgf-bundles-reader key
+# is read-only). Same Secret shape as indexBucket.
+#   kubectl create secret generic kace-kgf-bucket \
+#     --from-literal=access_key=... --from-literal=secret_key=...
+kgfBucket:
+  secretName: ""
+  accessKeyKey: "access_key"
+  secretKeyKey: "secret_key"
+
 ingress:
   enabled: false
   className: ""
@@ -263,6 +272,18 @@ app_config:
   # only holds the finished index, and premium SSD is billed on the provisioned
   # size rather than what is used.
   qlever_index_serving_pvc_size: ""
+  # kgf-rs bundle flow (/convert_kgf builds, /handle_tag_creation_kgf serves).
+  # Bundles go to gs://{kgf_bucket}/{shortname}/{tag}/ (S3 API, kgfBucket keys);
+  # kgf_deployment is the hand-applied kgf-rs deploy/gke Deployment on the
+  # serving cluster, restarted once its sync sidecar has mirrored a new version.
+  kgf_image: "ghcr.io/frink-okn/kgf:v0.6.0"
+  kgf_bucket: "frink-kgf-bundles"
+  kgf_bucket_endpoint: "https://storage.googleapis.com"
+  kgf_prefixes_url: "https://raw.githubusercontent.com/frink-okn/okn-registry/refs/heads/main/docs/registry/prefixes.yaml"
+  kgf_deployment: "frink-kgf-server"
+  kgf_public_url: "https://apps.okn.us/kgf"
+  # GitHub repo for owner failure issues (needs GH_TOKEN); where RIOT files its own.
+  owner_issue_repo: "frink-okn/graph-coordination"
   # Bucket used to move a finished index from the build cluster to the serving
   # cluster (an RWO PVC cannot span clusters). Empty = single-cluster mode: the
   # build PVC is the serving PVC and no transfer happens. GCS works via its

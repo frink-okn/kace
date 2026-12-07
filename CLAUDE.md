@@ -60,6 +60,8 @@ LakeFS event → webhook (FastAPI) → Temporal workflow → K8s Job(s) (convers
 | `POST /sync_ldf` | `LDFSyncWorkflow` | `ldf-sync-{repo or "all"}` |
 | `POST /trigger_qlever_index` | `QLeverIndexWorkflow` | `qlever-index-build` |
 | `POST /trigger_qlever_federation_deploy` | `QLeverFederationDeploymentWorkflow` | `qlever-federation-deploy` |
+| `POST /convert_kgf` | `KgfBuildWorkflow` | `kgf-{repo}` |
+| `POST /handle_tag_creation_kgf` | `KgfDeploymentWorkflow` | `kgf-deploy-{repo}` |
 
 Two workflows are registered in the worker but have **no HTTP trigger**: `DeploymentWorkflow` (Fuseki + LDF + spider job — legacy tag-creation path) and `FusekiDeploymentWorkflow` (download HDT + Fuseki + LDF). Start them manually via a Temporal client (see `trigger_test.py`) if needed.
 
@@ -72,6 +74,8 @@ Two workflows are registered in the worker but have **no HTTP trigger**: `Deploy
 **Neo4j conversion** (`workflows/neo4j_conversion.py`): export dump → JSON → RDF conversion job → then **chains into `HDTConversionWorkflow` as a child workflow**, passing `files_list=[.../nt/graph.nt.gz]` so the child skips download and converts the local NT file.
 
 **LDF sync** (`workflows/ldf_sync.py`): per-KG — resolve latest tag/commit (`resolve_kg_ref`), compare against commit ids stored in a state ConfigMap, submit a K8s Job (`src/k8s/jobs/ldf_sync_kg.py` runs inside `config.ldf_sync_image`) to pull HDT into the shared LDF PVC, update state only on Job success. Afterwards render the LDF datasource ConfigMap (registry KGs + `config.ldf_extra_datasources`) and patch the deployment annotation for a rolling restart.
+
+**kgf flow** (`workflows/kgf_build.py`, `workflows/kgf_deployment.py`): a SEPARATE pipeline for repos moved to kgf-rs — their two lakeFS action files are swapped to the kgf endpoints (swap, never add: both flows would race for the same `stable_vX_Y_Z` and tag). Build: `get_future_tag` → download RDF at the merged commit → `prepare_kgf_build` renders the `kgf build` config (`temporal_app/kgf_config.py`, a port of kgf-rs `tools/okn-build-config.py` `render()`; `frink-options.kgf` semantics/contents copied verbatim) as a FILE on the work PVC (not the job ConfigMap — that is shared per job type) → `kgf-build-job` (distroless kgf image, `--input` per file) → bundle to `s3://{kgf_bucket}/{shortname}/{tag}/` with NO marker → `kgf/bundle.json` pointer committed to `stable_{tag}` → `create_release_tag`. Failures up to and including the kgf build open/comment a GitHub issue @-mentioning the owners in `owner_issue_repo` (`canary/github_issues.py`); later ones are Slack-only; a good build closes the KG's open issues. Deploy (on the tag): read the pointer (none = hand tag, stop) → write `{tag}.complete` (the publication) → `wait_kgf_mirrored` execs `test -d` in the kgf server's `sync` sidecar (REMOTE, needs `pods/exec`) → `restart_kgf_server` patches the restartedAt annotation and polls `{kgf_public_url}/{shortname}/v/{tag}/manifest` for 200 → email. The lakeFS tag guard accepts a release tag when `kgf/bundle.json` names its version, else falls back to the void check. A kgf-only tag has no hdt/nt/void, so the federated build skips that KG and LDF sync fails for it.
 
 ## Federated QLever index build (QLeverIndexWorkflow)
 
@@ -167,7 +171,7 @@ do not add routes to a separate app or router without it.
 4. Register in `worker.py` — the workflow class AND every new activity. Temporal rejects unregistered activities at runtime; this is the most common miss.
 5. Add an endpoint in `temporal_server.py`: deterministic workflow id, `cancel_existing_workflow()` before `start_workflow()` (preserves at-most-one-in-flight), task queue `frink-temporal-queue`.
 6. New config: env var in `.env-template` + field in `src/config.py` + lowercase key in `helm-chart/kace/values.yaml` `app_config:` (keys are uppercased into container env by the `kace.env_variables` helper in `_helpers.tpl`).
-7. New K8s resource kinds need an entry in the worker ServiceAccount Role (`helm-chart/kace/templates/role.yaml` — currently configmaps, PVCs, jobs, deployments, services, secrets, ingresses, httproutes, healthcheckpolicies).
+7. New K8s resource kinds need an entry in the worker ServiceAccount Role (`helm-chart/kace/templates/role.yaml` — currently configmaps, PVCs, pods (+ pods/log, pods/exec), jobs, deployments, services, secrets, ingresses, httproutes, healthcheckpolicies) and, for serving-cluster calls, in `deploy/gke-remote-rbac.yaml`.
 
 ## Conventions worth knowing
 

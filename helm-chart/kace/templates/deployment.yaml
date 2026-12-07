@@ -164,6 +164,18 @@ spec:
                   name: {{ .Values.indexBucket.secretName }}
                   key: {{ .Values.indexBucket.secretKeyKey }}
             {{- end }}
+            {{- if .Values.kgfBucket.secretName }}
+            - name: KGF_BUCKET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.kgfBucket.secretName }}
+                  key: {{ .Values.kgfBucket.accessKeyKey }}
+            - name: KGF_BUCKET_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.kgfBucket.secretName }}
+                  key: {{ .Values.kgfBucket.secretKeyKey }}
+            {{- end }}
           resources:
             {{- toYaml .Values.temporal_worker.resources | nindent 12 }}
           volumeMounts:

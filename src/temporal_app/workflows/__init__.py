@@ -6,6 +6,8 @@ from .qlever_deployment import QLeverDeploymentWorkflow
 from .qlever_federation_deployment import QLeverFederationDeploymentWorkflow
 from .fuseki_deployment import FusekiDeploymentWorkflow
 from .ldf_sync import LDFSyncWorkflow
+from .kgf_build import KgfBuildWorkflow
+from .kgf_deployment import KgfDeploymentWorkflow
 
 __all__ = [
     "HDTConversionWorkflow",
@@ -16,4 +18,6 @@ __all__ = [
     "QLeverFederationDeploymentWorkflow",
     "FusekiDeploymentWorkflow",
     "LDFSyncWorkflow",
+    "KgfBuildWorkflow",
+    "KgfDeploymentWorkflow",
 ]

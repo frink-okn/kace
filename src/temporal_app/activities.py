@@ -15,6 +15,14 @@ import re
 import threading
 from log_util import LoggingUtil
 from config import config as app_config
+from canary.github_issues import issue_title, issue_body, open_or_comment, close_resolved
+from . import kgf_config
+from datetime import datetime, timezone
+from kubernetes.stream import stream as k8s_stream
+import html
+import httpx
+import json
+import yaml
 
 logger = LoggingUtil.init_logging(__name__)
 
@@ -1438,3 +1446,313 @@ async def tag_void_build() -> str:
         return ''
     logger.info(f"{repo}: tagged {version} at {branch}")
     return version
+
+
+# ---------------------------------------------------------------------------
+# kgf-rs bundle flow: KgfBuildWorkflow (/convert_kgf) and
+# KgfDeploymentWorkflow (/handle_tag_creation_kgf).
+#
+# The bucket follows kgf-rs deploy/gke/publish.sh: a version lives at
+# {shortname}/{tag}/ and is published by a {shortname}/{tag}.complete marker
+# written last. The server pod's sync sidecar mirrors only marked versions into
+# /bundles, and the server never rescans, so a new version needs a restart
+# once the mirror has landed.
+# ---------------------------------------------------------------------------
+KGF_BUNDLE_ROOT = "/bundles"          # the sidecar's mirror inside the server pod
+KGF_SYNC_CONTAINER = "sync"
+KGF_SMALL_JOB = {"requests": {"cpu": "1", "memory": "1Gi"},
+                 "limits": {"cpu": "2", "memory": "2Gi"}}
+
+
+def _kgf_bucket_job(job_name: str, repo: str, ref: str, script: str) -> str:
+    """An s5cmd Job on the build cluster, which mounts the work PVC at /mnt/repo.
+    Same s5cmd image as the qlever index transfer, with KACE's kgf writer key."""
+    JobMan(cluster=clients.LOCAL).run_job(
+        job_type="qlever-fetch-job",
+        job_name=job_name,
+        repo=repo,
+        branch=ref,
+        command=["/bin/sh", "-c", script],
+        resources=KGF_SMALL_JOB,
+        env_vars={
+            "BUCKET_ENDPOINT": app_config.kgf_bucket_endpoint,
+            "AWS_ACCESS_KEY_ID": app_config.kgf_bucket_access_key,
+            "AWS_SECRET_ACCESS_KEY": app_config.kgf_bucket_secret_key,
+        },
+    )
+    logger.info(f"Submitted {job_name}")
+    return job_name
+
+
+@activity.defn
+async def prepare_kgf_build(kg: dict, repo: str, commit: str, tag: str, inputs: list,
+                            local_dir: str, working_dir: str, memory_limit: str) -> list:
+    """Write the `kgf build` config onto the work PVC; return the Job args.
+
+    `local_dir` and `working_dir` are the same directory as the worker and the
+    Job pod see it. The config is a file there rather than the job template's
+    ConfigMap because JobMan names that ConfigMap per job TYPE: two KGs building
+    at once would overwrite each other's config before their pods start.
+
+    A registry entry kgf-rs refuses fails here, before any Job runs.
+    """
+    try:
+        doc = kgf_config.render(kg, f"{working_dir}/kgf/prefixes.yaml",
+                                {"memory_limit": memory_limit,
+                                 "temp_dir": f"{working_dir}/kgf/tmp"})
+    except ValueError as e:
+        raise ApplicationError(str(e), non_retryable=True)
+
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as http:
+        r = await http.get(app_config.kgf_prefixes_url)
+        r.raise_for_status()
+        prefixes = r.text
+
+    shortname = kg["shortname"]
+    kgf_dir = f"{local_dir}/kgf"
+    for d in (kgf_dir, f"{kgf_dir}/tmp", f"{kgf_dir}/out", f"{kgf_dir}/out/{shortname}"):
+        os.makedirs(d, exist_ok=True)
+        # The kgf image runs as uid 10001, not as the worker that made these.
+        os.chmod(d, 0o777)
+    with open(f"{kgf_dir}/prefixes.yaml", "w") as f:
+        f.write(prefixes)
+    with open(f"{kgf_dir}/build.yaml", "w") as f:
+        yaml.safe_dump(doc, f, sort_keys=False)
+
+    return kgf_config.build_args(
+        config_path=f"{working_dir}/kgf/build.yaml",
+        out=f"{working_dir}/kgf/out/{shortname}/{tag}",
+        inputs=inputs,
+        version=tag,
+        source_url=f"lakefs://{repo}/{commit}",
+        builder_image=app_config.kgf_image,
+    )
+
+
+@activity.defn
+async def submit_kgf_bundle_upload(repo: str, commit: str, shortname: str, tag: str,
+                                   bundle_dir: str) -> str:
+    """Copy a built bundle to s3://{kgf_bucket}/{shortname}/{tag}/ WITHOUT the
+    marker: nothing is served until the tag's deploy writes it. Refuses a
+    version that is already published (published versions are immutable)."""
+    dest = f"s3://{app_config.kgf_bucket}/{shortname}/{tag}"
+    script = (
+        "set -e\n"
+        f'if /s5cmd --endpoint-url "$BUCKET_ENDPOINT" ls "{dest}.complete" >/dev/null 2>&1; then\n'
+        f'  echo "{shortname}/{tag} is already published; refusing to overwrite it" >&2; exit 1\n'
+        "fi\n"
+        f'/s5cmd --endpoint-url "$BUCKET_ENDPOINT" cp "{bundle_dir}/*" "{dest}/"\n'
+    )
+    return _kgf_bucket_job(kgf_config.job_name("kgf-upload", repo, tag), repo, commit, script)
+
+
+@activity.defn
+async def write_kgf_pointer(repo: str, commit: str, tag: str, shortname: str,
+                            local_bundle_dir: str, local_dir: str) -> dict:
+    """Commit kgf/bundle.json to stable_{tag}, cut from the built commit.
+
+    The tag guard checks its `version`; the deploy reads its `location`.
+    Returns upload_files' {stable_branch_name, future_tag}.
+
+    ponytail: if stable_{tag} already exists (a run that failed before tagging),
+    upload_files reuses it, so the tag's lakeFS snapshot is that older cut. The
+    pointer's `source` still names the commit the bundle was built from; reset
+    the branch first if the snapshot itself must match.
+    """
+    with open(f"{local_bundle_dir}/manifest.json") as f:
+        manifest = json.load(f)
+    if (manifest.get("id"), manifest.get("version")) != (shortname, tag):
+        raise ApplicationError(
+            f"bundle manifest says {manifest.get('id')} {manifest.get('version')}, "
+            f"expected {shortname} {tag}", non_retryable=True)
+    # upload_files re-resolves the version; if someone tagged meanwhile it would
+    # land on a different stable branch than the bundle was built for.
+    now = await resolve_future_tag(repo)
+    if now != tag:
+        raise ApplicationError(
+            f"{repo}: next version moved from {tag} to {now} during the build "
+            f"(tagged by hand meanwhile?); not publishing", non_retryable=True)
+
+    doc = kgf_config.pointer(shortname, tag, app_config.kgf_bucket,
+                             f"lakefs://{repo}/{commit}", app_config.kgf_image, manifest)
+    path = f"{local_dir}/kgf/bundle.json"
+    with open(path, "w") as f:
+        json.dump(doc, f, indent=2)
+    result = await upload_files(repo=repo, root_branch=commit,
+                                local_files=[(path, os.path.dirname(kgf_config.POINTER_PATH))])
+    if result["future_tag"] != tag:
+        raise ApplicationError(f"{repo}: uploaded to {result['stable_branch_name']}, "
+                               f"expected the branch for {tag}", non_retryable=True)
+    return result
+
+
+@activity.defn
+async def create_release_tag(repo: str, tag: str, ref: str) -> str:
+    """Tag `ref`. lakeFS runs the pre-create-tag guard (which refuses a commit
+    without a matching kgf/bundle.json or void.nt) and then the post-create-tag
+    action that deploys."""
+    if not await create_tag(repo, tag, ref):
+        raise ApplicationError(f"{repo}: tag {tag} already exists; not re-tagging",
+                               non_retryable=True)
+    logger.info(f"{repo}: tagged {tag} at {ref}")
+    return tag
+
+
+@activity.defn
+async def notify_owners_github(repo: str, shortname: str, handles: list, commit: str,
+                               step: str, error_text: str, workflow_id: str) -> str:
+    """Open (or comment on) a GitHub issue @-mentioning the KG's owners.
+    Returns the issue URL, or "" when there is nobody or no token to do it with."""
+    if not (handles and app_config.gh_token and app_config.owner_issue_repo):
+        logger.info(f"{repo}: no GitHub handles/token/repo; owner issue skipped")
+        return ""
+    title = issue_title(shortname, step)
+    body = issue_body(handles, repo, commit, step, error_text, workflow_id)
+    url = await asyncio.to_thread(
+        _with_github, lambda http: open_or_comment(http, app_config.owner_issue_repo, title, body))
+    logger.info(f"{repo}: owners notified at {url}")
+    return url
+
+
+@activity.defn
+async def close_owner_issues(shortname: str, tag: str) -> list:
+    """A good build closes the KG's open failure issues, so owners see their fix
+    worked. Returns the closed issue URLs."""
+    if not (app_config.gh_token and app_config.owner_issue_repo):
+        return []
+    comment = f"Fixed: {shortname} {tag} built and tagged. Closing."
+    closed = await asyncio.to_thread(
+        _with_github, lambda http: close_resolved(http, app_config.owner_issue_repo, shortname, comment))
+    if closed:
+        logger.info(f"{shortname}: closed {closed}")
+    return closed
+
+
+def _with_github(fn):
+    with httpx.Client(timeout=30, headers={
+        "Authorization": f"Bearer {app_config.gh_token}",
+        "Accept": "application/vnd.github+json",
+    }) as http:
+        return fn(http)
+
+
+@activity.defn
+async def read_kgf_pointer(repo: str, tag: str) -> dict:
+    """kgf/bundle.json at the tag. Missing means the tag was not made by the
+    kgf build (a hand tag, or the HDT flow), so there is nothing to deploy."""
+    text = await read_object_text(repo, tag, kgf_config.POINTER_PATH)
+    if text is None:
+        raise ApplicationError(
+            f"{repo}@{tag} has no {kgf_config.POINTER_PATH}: not a kgf build "
+            f"(tagged by hand, or by the HDT flow?); nothing deployed", non_retryable=True)
+    doc = json.loads(text)
+    if doc.get("version") != tag:
+        raise ApplicationError(f"{repo}@{tag}: {kgf_config.POINTER_PATH} is for "
+                               f"{doc.get('version')}", non_retryable=True)
+    return doc
+
+
+@activity.defn
+async def submit_kgf_publish_marker(shortname: str, tag: str) -> str:
+    """Write {shortname}/{tag}.complete, after checking the bundle's manifest is
+    in the bucket. This marker IS the publication: the sidecar starts mirroring."""
+    base = f"s3://{app_config.kgf_bucket}/{shortname}/{tag}"
+    script = (
+        "set -e\n"
+        f'/s5cmd --endpoint-url "$BUCKET_ENDPOINT" ls "{base}/manifest.json"\n'
+        f'echo "{tag}" > /tmp/done\n'
+        f'/s5cmd --endpoint-url "$BUCKET_ENDPOINT" cp /tmp/done "{base}.complete"\n'
+    )
+    return _kgf_bucket_job(kgf_config.job_name("kgf-publish", shortname, tag), shortname, tag, script)
+
+
+def _kgf_server_pod(cluster: str) -> str:
+    ns = clients.namespace(cluster)
+    dep = clients.apps_v1(cluster).read_namespaced_deployment(app_config.kgf_deployment, ns)
+    selector = ",".join(f"{k}={v}" for k, v in dep.spec.selector.match_labels.items())
+    for pod in clients.core_v1(cluster).list_namespaced_pod(ns, label_selector=selector).items:
+        if pod.status.phase == "Running" and not pod.metadata.deletion_timestamp:
+            return pod.metadata.name
+    return ""
+
+
+def _kgf_on_disk(cluster: str, pod: str, path: str) -> bool:
+    """`test -d` in the sync sidecar, as publish.sh does. The sidecar renames a
+    version into place only once its copy completes, so existing == complete."""
+    resp = k8s_stream(clients.core_v1(cluster).connect_get_namespaced_pod_exec,
+                      pod, clients.namespace(cluster), container=KGF_SYNC_CONTAINER,
+                      command=["test", "-d", path], stdout=True, stderr=True,
+                      stdin=False, tty=False, _preload_content=False)
+    try:
+        resp.run_forever(timeout=30)
+        return resp.returncode == 0
+    finally:
+        resp.close()
+
+
+@activity.defn
+async def wait_kgf_mirrored(shortname: str, tag: str, timeout_seconds: int = 5400,
+                            poll_seconds: int = 15) -> None:
+    """Block until the server pod's sidecar has mirrored the version. Restarting
+    before that would put the server in front of a fetch it cannot see the end
+    of. Default timeout matches publish.sh's KGF_WAIT_TIMEOUT."""
+    cluster = clients.REMOTE
+    path = f"{KGF_BUNDLE_ROOT}/{shortname}/{tag}"
+    deadline = asyncio.get_event_loop().time() + timeout_seconds
+    last_error = ""
+    while True:
+        try:
+            pod = _kgf_server_pod(cluster)
+            if pod and _kgf_on_disk(cluster, pod, path):
+                logger.info(f"{path} is on disk in {pod}")
+                return
+        except Exception as e:   # pod restarting, exec refused: keep polling, report at timeout
+            last_error = f"{type(e).__name__}: {e}"
+        if asyncio.get_event_loop().time() >= deadline:
+            raise ApplicationError(
+                f"{path} not mirrored after {timeout_seconds}s; not restarting. "
+                f"Check: kubectl -n {clients.namespace(cluster)} logs deploy/"
+                f"{app_config.kgf_deployment} -c {KGF_SYNC_CONTAINER}"
+                + (f" (last error: {last_error})" if last_error else ""),
+                non_retryable=True)
+        activity.heartbeat({"path": path})
+        await asyncio.sleep(poll_seconds)
+
+
+@activity.defn
+async def restart_kgf_server(shortname: str, tag: str, timeout_seconds: int = 1800,
+                             poll_seconds: int = 15) -> str:
+    """`kubectl rollout restart` the kgf server, then wait until the new version
+    answers. Only a restarted server knows the version, so its manifest URL
+    returning 200 proves both the rollout and the scan. Returns that URL.
+
+    ponytail: one restart per tag; batch if many tags land together.
+    """
+    cluster = clients.REMOTE
+    clients.apps_v1(cluster).patch_namespaced_deployment(
+        app_config.kgf_deployment, clients.namespace(cluster),
+        {"spec": {"template": {"metadata": {"annotations": {
+            "kubectl.kubernetes.io/restartedAt": datetime.now(timezone.utc).isoformat()}}}}})
+    url = f"{app_config.kgf_public_url.rstrip('/')}/{shortname}/v/{tag}/manifest"
+    deadline = asyncio.get_event_loop().time() + timeout_seconds
+    status = "no response"
+    async with httpx.AsyncClient(timeout=30) as http:
+        while True:
+            try:
+                status = (await http.get(url)).status_code
+                if status == 200:
+                    return url
+            except httpx.HTTPError as e:
+                status = type(e).__name__
+            if asyncio.get_event_loop().time() >= deadline:
+                raise ApplicationError(f"{url} still {status} {timeout_seconds}s after restart",
+                                       non_retryable=True)
+            activity.heartbeat({"url": url, "status": str(status)})
+            await asyncio.sleep(poll_seconds)
+
+
+@activity.defn
+async def notify_kgf_deployed(title: str, tag: str, recipient_email: str, url: str) -> None:
+    body = (f"<p>{html.escape(title)} {html.escape(tag)} is now served by FRINK's "
+            f"KGF server.</p><p>Manifest: <a href=\"{url}\">{url}</a></p>")
+    mail_canary.send_email(recipient_email, f"{title} {tag} deployed (KGF)", body)

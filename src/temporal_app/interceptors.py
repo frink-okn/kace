@@ -37,11 +37,16 @@ def should_alert(workflow_type: str, err: BaseException) -> bool:
     )
 
 
-def failure_message(workflow_type: str, workflow_id: str, err: BaseException) -> str:
+def root_cause(err: BaseException) -> BaseException:
     # "Activity task failed" says nothing; the useful text is at the bottom of
     # the cause chain (the activity's own exception).
     while getattr(err, "cause", None) is not None:
         err = err.cause
+    return err
+
+
+def failure_message(workflow_type: str, workflow_id: str, err: BaseException) -> str:
+    err = root_cause(err)
     return f"❌ `{workflow_type}` failed (`{workflow_id}`): {type(err).__name__}: {str(err)[:1500]}"
 
 

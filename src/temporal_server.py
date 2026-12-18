@@ -377,21 +377,6 @@ async def handle_tag_creation(
 
     logger.info(f"Started QLeverDeploymentWorkflow: id={handle.id}, run_id={handle.result_run_id}")
 
-    # Also kick off LDF sync for this single repo so the aggregator picks up
-    # the new tag without needing a manual /sync_ldf call.
-    ldf_workflow_id = f"ldf-sync-{repo_id}"
-    try:
-        await cancel_existing_workflow(client, ldf_workflow_id)
-        ldf_handle = await client.start_workflow(
-            "LDFSyncWorkflow",
-            args=[repo_id],
-            id=ldf_workflow_id,
-            task_queue="frink-temporal-queue",
-        )
-        logger.info(f"Started LDFSyncWorkflow: id={ldf_handle.id}")
-    except Exception as e:
-        logger.warning(f"Could not start LDFSyncWorkflow for {repo_id}: {e}")
-
     return {
         "message": f"Started QLever deployment via Temporal, anticipated address {config.frink_address}/{kg_name}/sparql",
         "workflow_id": handle.id,

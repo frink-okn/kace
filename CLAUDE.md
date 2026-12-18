@@ -47,7 +47,7 @@ LakeFS event → webhook (FastAPI) → Temporal workflow → K8s Job(s) (convers
                                                      ↓
                                        tag creation → deploy SPARQL endpoint
                                                      ↓
-                                       LDF aggregator sync → Slack/email canary
+                                       Slack/email canary
 ```
 
 ## Endpoints → workflows (`src/temporal_server.py`, port 9899)
@@ -56,8 +56,8 @@ LakeFS event → webhook (FastAPI) → Temporal workflow → K8s Job(s) (convers
 |---|---|---|
 | `POST /convert_to_hdt` | `HDTConversionWorkflow` | `hdt-{repo}` |
 | `POST /convert_neo4j_to_hdt` | `Neo4jConversionWorkflow` | `neo4j-{repo}` |
-| `POST /handle_tag_creation` | `QLeverDeploymentWorkflow` + kicks `LDFSyncWorkflow` | `qlever-deployment-{repo}`, `ldf-sync-{repo}` |
-| `POST /sync_ldf` | `LDFSyncWorkflow` | `ldf-sync-{repo or "all"}` |
+| `POST /handle_tag_creation` | `QLeverDeploymentWorkflow` (no longer kicks LDF sync — LDF is being retired) | `qlever-deployment-{repo}` |
+| `POST /sync_ldf` | `LDFSyncWorkflow` (manual only) | `ldf-sync-{repo or "all"}` |
 | `POST /trigger_qlever_index` | `QLeverIndexWorkflow` | `qlever-index-build` |
 | `POST /trigger_qlever_federation_deploy` | `QLeverFederationDeploymentWorkflow` | `qlever-federation-deploy` |
 | `POST /convert_kgf` | `KgfBuildWorkflow` | `kgf-{repo}` |

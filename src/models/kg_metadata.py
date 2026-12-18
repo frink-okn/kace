@@ -1,4 +1,4 @@
-from typing import List, Dict, Optional, Union
+from typing import Any, List, Dict, Optional, Union
 import httpx
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator, ConfigDict
 import yaml
@@ -44,6 +44,9 @@ class FrinkOptions(BaseModel):
     lakefs_repo: Optional[str] = Field(alias="lakefs-repo", default=None)
     neo4j_conversion_config_path: Optional[str] = Field(alias="neo4j-conversion-config-path", default="")
     augmentations: Optional[List[AugmentationStep]] = Field(default_factory=list)
+    # `kgf build` semantics/contents, copied verbatim into the bundle config by
+    # temporal_app/kgf_config.render(); kgf-rs owns the schema.
+    kgf: Optional[Dict[str, Any]] = None
 
 # Define a model for each KG item
 class KG(BaseModel):
@@ -56,6 +59,7 @@ class KG(BaseModel):
     # Registry entries carry either one URL or a list of them.
     funding: Optional[Union[str, List[str]]] = None
     homepage: Optional[str] = None
+    license: Optional[str] = None
     shortname: Optional[str] = None
     sparql: Optional[str] = None
     template: Optional[str] = None

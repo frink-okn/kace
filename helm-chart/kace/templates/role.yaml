@@ -38,6 +38,15 @@ rules:
   verbs:
     - get
     - list
+# The kgf deploy waits for the kgf server's sync sidecar by running `test -d`
+# in it (wait_kgf_mirrored), as kgf-rs publish.sh does with kubectl exec.
+- apiGroups:
+  - ""
+  resources:
+    - pods/exec
+  verbs:
+    - create
+    - get
 - apiGroups:
   - "apps"
   resources:

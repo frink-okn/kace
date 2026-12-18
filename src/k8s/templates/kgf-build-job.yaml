@@ -1,0 +1,6 @@
+# `kgf build` in the kgf-rs image (distroless: kgf + hdtc only, no shell).
+# The image is overridden per run by config.kgf_image; the build config is a
+# file on the work PVC, written by the prepare_kgf_build activity.
+image: ghcr.io/frink-okn/kgf:v0.6.0
+command:
+  - kgf

@@ -46,7 +46,8 @@ def main():
     assert not undecorated, "activities the Worker would reject:\n  " + "\n  ".join(undecorated)
 
     # and the workflows it registers must be real workflow definitions
-    for wf in ("HDTConversionWorkflow", "QLeverIndexWorkflow", "QLeverDeploymentWorkflow"):
+    for wf in ("HDTConversionWorkflow", "QLeverIndexWorkflow", "QLeverDeploymentWorkflow",
+               "KgfBuildWorkflow", "KgfDeploymentWorkflow"):
         cls = getattr(worker, wf)
         assert getattr(cls, "__temporal_workflow_definition", None), f"{wf} lost @workflow.defn"
 

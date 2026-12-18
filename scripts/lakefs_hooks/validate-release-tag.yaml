@@ -1,0 +1,60 @@
+name: Validate release tag
+description: |
+  Release tags (vX.Y.Z) must point at a KACE-built stable_vX_Y_Z commit, not main.
+  A kgf build (KgfBuildWorkflow, /convert_kgf) passes when kgf/bundle.json at the
+  commit names the tag's version; it writes no void. Everything else is checked
+  the HDT-flow way below.
+  KACE uploads hdt/nt/void/qlever to a stable_* branch only, and appends
+  <dataset> <http://purl.org/pav/version> "vX.Y.Z" to void/void.nt. A commit
+  without that triple has no artifacts for the tag being created, so the
+  post-create-tag deploy would bring up an endpoint with an empty index.
+on:
+  pre-create-tag:
+hooks:
+  - id: validate-release-tag
+    type: lua
+    description: Refuse a release tag whose commit is not the matching KACE build
+    properties:
+      script: |
+        -- lakeFS runs go-lua, which omits string.match/gsub/gmatch (no Lua
+        -- patterns). Pattern work goes through lakeFS's regexp/strings modules.
+        local lakefs = require("lakefs")
+        local hook = require("hook")
+        local regexp = require("regexp")
+        local strings = require("strings")
+
+        local repo = action.repository_id
+        local tag = action.tag_id
+        local commit = action.commit_id
+
+        -- Only release tags are governed; other labels pass through untouched.
+        -- [.] rather than \. : Lua rejects unknown escape sequences.
+        if not regexp.match("^v[0-9]+[.][0-9]+[.][0-9]+$", tag) then
+          return
+        end
+
+        local stable = "stable_" .. strings.replace(tag, ".", "_", -1)
+
+        -- kgf flow: the pointer to the bundle built for exactly this version.
+        -- KACE writes it with json.dump(indent=2), so the spacing is fixed.
+        local kcode, kbody = lakefs.get_object(repo, commit, "kgf/bundle.json")
+        if kcode == 200 and strings.contains(kbody, '"version": "' .. tag .. '"') then
+          return
+        end
+
+        local code, body = lakefs.get_object(repo, commit, "void/void.nt")
+
+        if code == 404 then
+          hook.fail("Tag " .. tag .. " points at commit " .. commit ..
+            ", which is missing required files - it is not a FRINK build. Merging to main only starts " ..
+            "the conversion; wait for the review email, then create this tag on branch " ..
+            stable .. " instead of main.")
+        elseif code ~= 200 then
+          hook.fail("Cannot read void/void.nt at commit " .. commit ..
+            " (HTTP " .. code .. ") - refusing tag " .. tag .. ".")
+        end
+
+        if not strings.contains(body, '<http://purl.org/pav/version> "' .. tag .. '"') then
+          hook.fail("Commit " .. commit .. " carries artifacts built for a different version than " ..
+            tag .. ". Create the tag on the head of " .. stable .. ".")
+        end

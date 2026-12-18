@@ -44,6 +44,10 @@ rules:
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get", "list"]
+  # wait_kgf_mirrored runs `test -d` in the kgf server's sync sidecar.
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create", "get"]
   - apiGroups: ["apps"]
     resources: ["deployments", "deployments/scale", "replicasets", "replicasets/scale"]
     verbs: ["create", "delete", "deletecollection", "get", "list", "patch", "update", "watch"]

@@ -15,6 +15,7 @@ from config import config
 from canary.slack import slack_canary
 from temporal_app.client import get_client
 from temporal_app.workflows.hdt_conversion import HDTConversionInput
+from temporal_app.workflows.kgf_build import KgfBuildInput
 from temporalio.client import WorkflowExecutionStatus
 
 def require_token(x_kace_token: str = Header(None)) -> None:
@@ -376,26 +377,94 @@ async def handle_tag_creation(
 
     logger.info(f"Started QLeverDeploymentWorkflow: id={handle.id}, run_id={handle.result_run_id}")
 
-    # Also kick off LDF sync for this single repo so the aggregator picks up
-    # the new tag without needing a manual /sync_ldf call.
-    ldf_workflow_id = f"ldf-sync-{repo_id}"
-    try:
-        await cancel_existing_workflow(client, ldf_workflow_id)
-        ldf_handle = await client.start_workflow(
-            "LDFSyncWorkflow",
-            args=[repo_id],
-            id=ldf_workflow_id,
-            task_queue="frink-temporal-queue",
-        )
-        logger.info(f"Started LDFSyncWorkflow: id={ldf_handle.id}")
-    except Exception as e:
-        logger.warning(f"Could not start LDFSyncWorkflow for {repo_id}: {e}")
-
     return {
         "message": f"Started QLever deployment via Temporal, anticipated address {config.frink_address}/{kg_name}/sparql",
         "workflow_id": handle.id,
         "run_id": handle.result_run_id,
     }
+
+
+@app.post("/convert_kgf")
+async def convert_kgf(
+    action_model: LakefsMergeActionModel,
+    cpu: int = Query(3),
+    memory: str = Query("4Gi"),
+    ephemeral: str = Query("256Mi"),
+    exclude_files: str = Query(""),
+    exclude_known_extension: str = Query(""),
+):
+    """Merge to main -> kgf bundle in the bucket -> release tag (KgfBuildWorkflow).
+
+    The kgf counterpart of /convert_to_hdt, for repos whose lakeFS post-merge
+    action was switched here. At most one run per repo.
+    """
+    repo_id = action_model.repository_id
+    workflow_id = f"kgf-{repo_id}"
+    await registry_entry(repo_id)
+
+    # hdtc (run by kgf build) gets the same soft buffer budget as in the HDT flow.
+    program_memory = memory_sizing.hdtc_budget(memory)
+    slack_canary.notify_event(
+        event_name="Merge to Main (kgf build)",
+        repository=repo_id,
+        commit=action_model.commit_id,
+        branch=action_model.branch_id,
+    )
+
+    client = await get_client()
+    if await cancel_existing_workflow(client, workflow_id):
+        slack_canary.send_message(f"🔄 Cancelled previous kgf build for {repo_id}, starting fresh.")
+    await cleanup_repo_files(repo_id)
+
+    handle = await client.start_workflow(
+        "KgfBuildWorkflow",
+        KgfBuildInput(
+            action_payload=action_model.dict(),
+            cpu=cpu,
+            pod_memory=memory,
+            ephemeral=ephemeral,
+            program_memory=program_memory,
+            exclude_files=[x.strip() for x in exclude_files.split(",") if x.strip()] or None,
+            exclude_known_extension=[x.strip().lstrip(".") for x in exclude_known_extension.split(",")
+                                     if x.strip()] or None,
+        ),
+        id=workflow_id,
+        task_queue="frink-temporal-queue",
+    )
+    logger.info(f"Started KgfBuildWorkflow: id={handle.id}, run_id={handle.result_run_id}")
+    return {"message": "Started kgf build workflow via Temporal.",
+            "workflow_id": handle.id, "run_id": handle.result_run_id}
+
+
+@app.post("/handle_tag_creation_kgf")
+async def handle_tag_creation_kgf(action_model: LakefTagCreationModel = Body(...)):
+    """Release tag -> bundle published and served by kgf-rs (KgfDeploymentWorkflow).
+
+    For repos whose lakeFS post-create-tag action was switched here. The tag
+    must carry kgf/bundle.json (KgfBuildWorkflow writes it); otherwise the
+    workflow fails with a Slack alert and nothing is deployed.
+    """
+    repo_id = action_model.repository_id
+    workflow_id = f"kgf-deploy-{repo_id}"
+    await registry_entry(repo_id)
+    slack_canary.notify_event(
+        event_name="Tag is created, proceeding to kgf deployment",
+        repository=repo_id,
+        tag_created=action_model.tag_id,
+    )
+
+    client = await get_client()
+    if await cancel_existing_workflow(client, workflow_id):
+        slack_canary.send_message(f"🔄 Cancelled previous kgf deployment for {repo_id}, starting fresh.")
+    handle = await client.start_workflow(
+        "KgfDeploymentWorkflow",
+        action_model.dict(),
+        id=workflow_id,
+        task_queue="frink-temporal-queue",
+    )
+    logger.info(f"Started KgfDeploymentWorkflow: id={handle.id}, run_id={handle.result_run_id}")
+    return {"message": "Started kgf deployment via Temporal.",
+            "workflow_id": handle.id, "run_id": handle.result_run_id}
 
 
 @app.post("/sync_ldf")

@@ -51,6 +51,17 @@ from .activities import (
     sync_void_repo,
     wait_void_artifacts,
     tag_void_build,
+    prepare_kgf_build,
+    submit_kgf_bundle_upload,
+    write_kgf_pointer,
+    create_release_tag,
+    notify_owners_github,
+    close_owner_issues,
+    read_kgf_pointer,
+    submit_kgf_publish_marker,
+    wait_kgf_mirrored,
+    restart_kgf_server,
+    notify_kgf_deployed,
 )
 
 from .workflows import (
@@ -62,6 +73,8 @@ from .workflows import (
     QLeverFederationDeploymentWorkflow,
     FusekiDeploymentWorkflow,
     LDFSyncWorkflow,
+    KgfBuildWorkflow,
+    KgfDeploymentWorkflow,
 )
 
 logger = LoggingUtil.init_logging(__name__)
@@ -91,6 +104,8 @@ async def main():
             QLeverFederationDeploymentWorkflow,
             FusekiDeploymentWorkflow, # Added
             LDFSyncWorkflow,
+            KgfBuildWorkflow,
+            KgfDeploymentWorkflow,
         ],
         activities=[
             run_k8s_job,
@@ -138,6 +153,17 @@ async def main():
             sync_void_repo,
             wait_void_artifacts,
             tag_void_build,
+            prepare_kgf_build,
+            submit_kgf_bundle_upload,
+            write_kgf_pointer,
+            create_release_tag,
+            notify_owners_github,
+            close_owner_issues,
+            read_kgf_pointer,
+            submit_kgf_publish_marker,
+            wait_kgf_mirrored,
+            restart_kgf_server,
+            notify_kgf_deployed,
         ],
         interceptors=[SlackFailureInterceptor()],
     )

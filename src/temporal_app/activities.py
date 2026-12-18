@@ -1462,11 +1462,19 @@ KGF_BUNDLE_ROOT = "/bundles"          # the sidecar's mirror inside the server p
 KGF_SYNC_CONTAINER = "sync"
 KGF_SMALL_JOB = {"requests": {"cpu": "1", "memory": "1Gi"},
                  "limits": {"cpu": "2", "memory": "2Gi"}}
+# The kgf image's USER. It writes data.hdt 0600, and the work PVC squashes root
+# to nobody, so only this uid can read the bundle back for the upload.
+KGF_IMAGE_USER = {"run_as_user": 10001, "run_as_group": 999}
 
 
 def _kgf_bucket_job(job_name: str, repo: str, ref: str, script: str) -> str:
     """An s5cmd Job on the build cluster, which mounts the work PVC at /mnt/repo.
     Same s5cmd image as the qlever index transfer, with KACE's kgf writer key."""
+    if not (app_config.kgf_bucket_access_key and app_config.kgf_bucket_secret_key):
+        # Without a key s5cmd hunts for cloud credentials and hangs instead of failing.
+        raise ApplicationError("no kgf bucket writer key: set KGF_BUCKET_ACCESS_KEY / "
+                               "KGF_BUCKET_SECRET_KEY (helm kgfBucket.secretName)",
+                               non_retryable=True)
     JobMan(cluster=clients.LOCAL).run_job(
         job_type="qlever-fetch-job",
         job_name=job_name,
@@ -1479,6 +1487,7 @@ def _kgf_bucket_job(job_name: str, repo: str, ref: str, script: str) -> str:
             "AWS_ACCESS_KEY_ID": app_config.kgf_bucket_access_key,
             "AWS_SECRET_ACCESS_KEY": app_config.kgf_bucket_secret_key,
         },
+        pod_security_context=KGF_IMAGE_USER,
     )
     logger.info(f"Submitted {job_name}")
     return job_name

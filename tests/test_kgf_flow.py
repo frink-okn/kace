@@ -199,6 +199,34 @@ async def main():
             assert names() == ["read_pointer"], names()
 
 
+def bucket_job_checks():
+    """Seen live on sterling: with no writer key s5cmd hung looking for cloud
+    credentials, and as root (squashed to nobody on the work PVC) it could not
+    read kgf's 0600 data.hdt."""
+    from temporal_app import activities as a
+    sub = []
+
+    class FakeJobMan:
+        def __init__(self, cluster):
+            pass
+
+        def run_job(self, **kw):
+            sub.append(kw)
+
+    a.JobMan = FakeJobMan
+    a.app_config.kgf_bucket_access_key = a.app_config.kgf_bucket_secret_key = ""
+    try:
+        a._kgf_bucket_job("j", "r", "c", "true")
+        raise AssertionError("ran a bucket Job with no key")
+    except ApplicationError as e:
+        assert e.non_retryable and not sub
+    a.app_config.kgf_bucket_access_key = a.app_config.kgf_bucket_secret_key = "x"
+    a._kgf_bucket_job("j", "r", "c", "true")
+    assert sub[0]["pod_security_context"]["run_as_user"] == 10001, sub
+
+
 if __name__ == "__main__":
     asyncio.run(main())
-    print("kgf flow checks passed (tag only after a good build; owners vs Slack; deploy order)")
+    bucket_job_checks()
+    print("kgf flow checks passed (tag only after a good build; owners vs Slack; deploy order; "
+          "bucket Jobs need a key and run as the kgf uid)")
